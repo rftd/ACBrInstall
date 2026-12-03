@@ -178,19 +178,48 @@ fn instalar_cross(ctx: &Ctx, fpcup: &Path, cfg: &PascalConfig) -> Result<()> {
             ctx.say(format!("aviso: alvo cross desconhecido: {nome}"));
             continue;
         };
+        if format!("{cpu}-{os}") == crate::platform::native_target() {
+            ctx.say(format!(
+                "  {nome}: usando o compilador nativo já instalado ({cpu}-{os})."
+            ));
+            continue;
+        }
         ctx.step(&format!("Instalando cross-compiler: {nome} ({cpu}-{os})"));
-        // o fpcup tenta baixar binutils/libs do alvo (confira: fpclazup --help)
+        // Cross builds reuse the native installation's sources. fpclazup rejects
+        // fpcURL/lazURL together with cross targets. Clean initializes the cross
+        // tools/libs before Build checks them.
         let args = vec![
             format!("--installdir={}", cfg.base.display()),
-            format!("--fpcURL={}", Component::Fpc.source(&cfg.fpc)),
-            format!("--lazURL={}", Component::Lazarus.source(&cfg.laz)),
             format!("--cputarget={cpu}"),
             format!("--ostarget={os}"),
+            "--only=FPCCleanOnly,FPCBuildOnly".into(),
+            "--autotools".into(),
             "--noconfirm".into(),
             "--verbose".into(),
         ];
         ctx.run(fpcup, &args, None, true)
             .with_context(|| format!("instalando cross-compiler {nome}"))?;
+        // fpclazup's LCL cross build can use the host widgetset and a different
+        // primary config path. Use the installation's configured compiler.
+        let lazarus = crate::platform::lazarus_dir(&cfg.base);
+        let widgetset = if matches!(*os, "win32" | "win64") {
+            "win32"
+        } else {
+            "gtk2"
+        };
+        ctx.run(
+            lazarus.join(format!("lazbuild{EXE}")),
+            &[
+                format!("--pcp={}", primary_config(&cfg.base).display()),
+                format!("--cpu={cpu}"),
+                format!("--os={os}"),
+                format!("--ws={widgetset}"),
+                s(&lazarus.join("lcl/interfaces/lcl.lpk")),
+            ],
+            None,
+            true,
+        )
+        .with_context(|| format!("compilando LCL para {nome}"))?;
     }
     Ok(())
 }
@@ -281,6 +310,23 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
     #[test]
+    fn native_target_selection_does_not_invoke_cross_tools() {
+        let native = crate::platform::native_target();
+        let Some((name, _, _)) = CROSS
+            .iter()
+            .find(|(_, cpu, os)| format!("{cpu}-{os}") == native)
+        else {
+            return;
+        };
+        let cfg = PascalConfig {
+            cross: vec![name.to_string()],
+            ..PascalConfig::default()
+        };
+        let ctx = Ctx::new(Arc::new(|_| {}));
+        instalar_cross(&ctx, Path::new("missing-cross-bootstrap"), &cfg).unwrap();
+    }
+
+    #[test]
     fn cross_compiler_failure_stops_the_build() {
         let root = std::env::temp_dir().join(format!(
             "pascal-cross-{}-{}",
@@ -292,7 +338,17 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let bootstrap = root.join("bootstrap");
-        fs::write(&bootstrap, "#!/bin/sh\nexit 29\n").unwrap();
+        fs::write(
+            &bootstrap,
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in --fpcURL=*|--lazURL=*) exit 13;; esac
+done
+printf '%s\n' "$@" > "$(dirname "$0")/cross-args"
+exit 29
+"#,
+        )
+        .unwrap();
         fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o755)).unwrap();
         let cfg = PascalConfig {
             base: root.clone(),
@@ -303,6 +359,42 @@ mod tests {
         let error = instalar_cross(&ctx, &bootstrap, &cfg).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("cross-compiler win32") && error.contains("código 29"));
+        let args = fs::read_to_string(root.join("cross-args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                format!("--installdir={}", root.display()),
+                "--cputarget=i386".into(),
+                "--ostarget=win32".into(),
+                "--only=FPCCleanOnly,FPCBuildOnly".into(),
+                "--autotools".into(),
+                "--noconfirm".into(),
+                "--verbose".into(),
+            ]
+        );
+        fs::write(&bootstrap, "#!/bin/sh\nexit 0\n").unwrap();
+        let lazarus = root.join("lazarus");
+        fs::create_dir(&lazarus).unwrap();
+        let lazbuild = lazarus.join("lazbuild");
+        fs::write(
+            &lazbuild,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/lcl-args\"\nexit 31\n",
+        )
+        .unwrap();
+        fs::set_permissions(&lazbuild, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = format!("{:#}", instalar_cross(&ctx, &bootstrap, &cfg).unwrap_err());
+        assert!(error.contains("compilando LCL para win32") && error.contains("código 31"));
+        let args = fs::read_to_string(lazarus.join("lcl-args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                format!("--pcp={}", primary_config(&root).display()),
+                "--cpu=i386".into(),
+                "--os=win32".into(),
+                "--ws=win32".into(),
+                s(&lazarus.join("lcl/interfaces/lcl.lpk")),
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
